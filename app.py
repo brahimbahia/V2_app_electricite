@@ -41,37 +41,62 @@ OUTPUT_COLS   = [
 ]
 
 # ── Helper: load & clean data ──────────────────────────────────────────────────
+import re as _re
+
+def _clean_cell(val):
+    """Extract the first number from a cell, e.g. '11m' → 11, '02 Roll' → 2."""
+    if pd.isna(val):
+        return np.nan
+    m = _re.match(r"[\d]+\.?[\d]*", str(val).strip())
+    return float(m.group()) if m else np.nan
+
 @st.cache_data
 def load_data(path: str) -> pd.DataFrame:
     df = pd.read_excel(path)
     df.columns = df.columns.str.strip()
 
-    # Convert everything to numeric, drop rows with missing feature/output values
     for col in FEATURE_COLS + OUTPUT_COLS:
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            df[col] = df[col].apply(_clean_cell)
 
-    df.dropna(subset=FEATURE_COLS + OUTPUT_COLS, inplace=True)
+    df.dropna(subset=FEATURE_COLS, inplace=True)   # must have area & rooms
+    df.fillna(0, inplace=True)                      # missing outputs → 0
     df.reset_index(drop=True, inplace=True)
     return df
 
 
 # ── Helper: nearest-neighbour estimate ────────────────────────────────────────
 def estimate(df: pd.DataFrame, area: float, rooms: int) -> dict:
-    # Normalise features to [0,1] range so area and rooms are weighted equally
-    area_range  = df["Area (m2)"].max() - df["Area (m2)"].min() or 1
-    rooms_range = df["Rooms"].max()     - df["Rooms"].min()     or 1
+    # Work on a clean copy with no NaN in feature columns
+    df = df.dropna(subset=["Area (m2)", "Rooms"]).copy()
+    df.reset_index(drop=True, inplace=True)
 
-    user_area_n  = (area  - df["Area (m2)"].min()) / area_range
-    user_rooms_n = (rooms - df["Rooms"].min())      / rooms_range
+    if df.empty:
+        raise ValueError("No valid rows in the dataset after cleaning.")
 
-    df_norm_area  = (df["Area (m2)"] - df["Area (m2)"].min()) / area_range
-    df_norm_rooms = (df["Rooms"]     - df["Rooms"].min())      / rooms_range
+    area_min   = df["Area (m2)"].min()
+    area_max   = df["Area (m2)"].max()
+    rooms_min  = df["Rooms"].min()
+    rooms_max  = df["Rooms"].max()
+
+    area_range  = (area_max  - area_min)  if (area_max  - area_min)  > 0 else 1
+    rooms_range = (rooms_max - rooms_min) if (rooms_max - rooms_min) > 0 else 1
+
+    user_area_n  = (area  - area_min)  / area_range
+    user_rooms_n = (rooms - rooms_min) / rooms_range
+
+    df_norm_area  = (df["Area (m2)"] - area_min)  / area_range
+    df_norm_rooms = (df["Rooms"]     - rooms_min) / rooms_range
 
     distances = np.sqrt(
         (df_norm_area  - user_area_n)  ** 2 +
         (df_norm_rooms - user_rooms_n) ** 2
     )
+
+    # Drop any remaining NaN distances before finding minimum
+    distances = distances.dropna()
+    if distances.empty:
+        raise ValueError("Could not compute distances — check your Excel data.")
 
     best_idx = distances.idxmin()
     ref      = df.loc[best_idx]
